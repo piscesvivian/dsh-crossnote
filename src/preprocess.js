@@ -1,11 +1,25 @@
-// 导出前源码预处理：把带 as/demote 的 @import 改写为 crossnote 能直接展开的普通指令。
-// 通过镜像目录结构到 staging 目录，保证图片/相对链接基准不变。
+// 导出前源码预处理：
+// 1) 把每个 @import 指向的文件复制成 staging 里的「生成副本」，在副本上完成
+//    章节切片 / 改名 / 标题降级（这些 crossnote 原生不支持）；
+// 2) 把副本里的相对图片/链接重写为「总纲目录」相对路径 —— 实测 crossnote 展开
+//    导入内容后一律按总纲目录解析相对目标，不按被导入文件目录，不重写就会丢图；
+// 3) 递归处理被导入文件自身的 @import，并做循环导入检测。
+//
+// 之所以在副本上做：crossnote 解析 #hash 时会重新切片，改过标题的副本再切片会失败，
+// 所以副本指令一律去掉 #hash，切片在本层一次做完。
+//
+// 两类相对路径的基准不同（实测）：
+//   - @import 的路径：相对「当前文件所在目录」
+//   - 图片/链接：相对「总纲所在目录」
 
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { parseDirectives } from './directive.js';
+import { rewriteRelativePaths } from './rewrite.js';
 
 const FENCE_RE = /^\s*(```|~~~)/;
+const GEN_DIR = '.dsh-gen';
 
 /** 把标题行 `#{1,6} ` 降级 n 级，clamp 到 1..6；跳过 fenced code。 */
 export function demoteHeadings(lines, n) {
@@ -56,7 +70,7 @@ export function renameMainHeading(text, name) {
   return lines.join('\n');
 }
 
-/** 依据 #slug 粗切章节（回退：整个文件）。crossnote 自身会做精确切片，这里只为 demote/rename 定界。 */
+/** 依据 #slug 粗切章节（回退：整个文件）。 */
 export function sliceByHeading(text, hash) {
   if (!hash) return text;
   const lines = text.split('\n');
@@ -71,69 +85,102 @@ export function sliceByHeading(text, hash) {
     const m = line.match(/^(#{1,6})\s+(.+)$/);
     if (m) headings.push({ i, level: m[1].length, text: m[2].trim() });
   });
-  const norm = (s) => s.toLowerCase().replace(/\s+/g, '-');
+  const norm = (s) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '');
   const target = headings.find((h) => norm(h.text) === norm(hash));
-  if (!target) return text; // 找不到就交给 crossnote 处理
+  if (!target) return text; // 找不到就退化为整文件
   const end = headings.find((h) => h.i > target.i && h.level <= target.level);
   return lines.slice(target.i, end ? end.i : lines.length).join('\n');
 }
 
 /**
- * 预处理 master.md，把带扩展属性的指令改写成普通指令并改写被导入文件副本。
+ * 预处理 master.md。
  * @returns {{masterContent:string, stagingDir:string, cleanup:()=>Promise<void>}}
  */
-export async function preprocess(masterPath, { tmpRoot }) {
+export async function preprocess(masterPath, { tmpRoot } = {}) {
   const masterAbs = path.resolve(masterPath);
   const masterDir = path.dirname(masterAbs);
-  const stagingDir = await fs.mkdtemp(path.join(tmpRoot, 'dsh-crossnote-'));
-  // 镜像 master 所在目录到 staging
-  const stagedMasterRel = path.basename(masterAbs);
+  const stagingDir = await fs.mkdtemp(path.join(tmpRoot || os.tmpdir(), 'dsh-crossnote-'));
   await copyDir(masterDir, stagingDir);
-  const stagedMaster = path.join(stagingDir, stagedMasterRel);
-  let content = await fs.readFile(stagedMaster, 'utf8');
 
-  const directives = parseDirectives(content);
-  let genIndex = 0;
-  for (const d of directives) {
-    if (!d.as && !d.demote) continue; // 无扩展属性：crossnote 原生处理
-    const srcRel = d.path;
-    const srcAbs = path.resolve(masterDir, srcRel);
-    let imported;
-    try {
-      imported = await fs.readFile(srcAbs, 'utf8');
-    } catch (err) {
-      throw new Error(`无法读取导入文件 ${srcRel}: ${err.message}`);
-    }
-    // 章节切片已在本层完成，生成的副本里标题会被改名/降级，
-    // 原始 #hash 在副本中不再可解析，因此必须去掉，避免 crossnote 二次切片。
-    imported = sliceByHeading(imported, d.hash);
-    if (d.as) imported = renameMainHeading(imported, d.as);
-    if (d.demote) imported = demoteHeadings(imported.split('\n'), d.demote);
-    // 写到源文件同目录的唯一文件，保持相对路径（图片/链接）基准深度不变
-    const genRel = path.join(path.dirname(srcRel), `.dsh-gen-${genIndex++}.md`);
-    const stagedTarget = path.join(stagingDir, genRel);
-    await fs.mkdir(path.dirname(stagedTarget), { recursive: true });
-    await fs.writeFile(stagedTarget, imported, 'utf8');
-    // 指令指向生成副本：不带 #hash、不带扩展属性
-    const target = genRel.replace(/\\/g, '/');
-    const replacement = d.comment
-      ? `<!-- @import "${target}" -->`
-      : `@import "${target}"`;
-    content = content.replace(d.raw, replacement);
-  }
-  await fs.writeFile(stagedMaster, content, 'utf8');
+  const ctx = { masterDir, stagingDir, counter: 0, stack: [masterAbs] };
+
+  const stagedMaster = path.join(stagingDir, path.basename(masterAbs));
+  const masterContent = await inlineDirectives(
+    await fs.readFile(masterAbs, 'utf8'),
+    masterAbs, // 源文件绝对路径（解析 @import 用）
+    stagingDir, // 这段内容在 staging 中的落点目录（生成相对路径用）
+    ctx,
+  );
+  await fs.writeFile(stagedMaster, masterContent, 'utf8');
 
   return {
-    masterContent: content,
+    masterContent,
     stagingDir,
     cleanup: () => fs.rm(stagingDir, { recursive: true, force: true }),
   };
+}
+
+/**
+ * 把内容里的每个 @import 换成指向生成副本的普通指令。
+ * @param {string} content
+ * @param {string} srcFileAbs  这段内容原始所在文件（@import 相对它解析）
+ * @param {string} outDirAbs   这段内容将落在 staging 的哪个目录（生成相对路径基准）
+ * @param {object} ctx
+ */
+async function inlineDirectives(content, srcFileAbs, outDirAbs, ctx) {
+  const directives = parseDirectives(content);
+  if (!directives.length) return content;
+  let out = content;
+  for (const d of directives.slice().reverse()) {
+    const genAbs = await buildVariant(d, srcFileAbs, ctx);
+    const target = path.relative(outDirAbs, genAbs).replace(/\\/g, '/');
+    const replacement = d.comment ? `<!-- @import "${target}" -->` : `@import "${target}"`;
+    out = out.slice(0, d.start) + replacement + out.slice(d.end);
+  }
+  return out;
+}
+
+/** 生成某个 import 的副本，返回副本绝对路径（位于 staging/.dsh-gen/）。 */
+async function buildVariant(d, srcFileAbs, ctx) {
+  const srcAbs = path.resolve(path.dirname(srcFileAbs), d.path);
+  if (ctx.stack.includes(srcAbs)) {
+    const chain = [...ctx.stack, srcAbs].map((p) => path.basename(p)).join(' -> ');
+    throw new Error(`检测到循环导入：${chain}`);
+  }
+
+  let text;
+  try {
+    text = await fs.readFile(srcAbs, 'utf8');
+  } catch (err) {
+    throw new Error(`无法读取导入文件 ${d.path}（解析为 ${srcAbs}）：${err.message}`);
+  }
+
+  if (d.hash) text = sliceByHeading(text, d.hash);
+  if (d.as) text = renameMainHeading(text, d.as);
+  if (d.demote) text = demoteHeadings(text.split('\n'), d.demote);
+
+  const genAbs = path.join(ctx.stagingDir, GEN_DIR, `${ctx.counter++}.md`);
+  await fs.mkdir(path.dirname(genAbs), { recursive: true });
+
+  ctx.stack.push(srcAbs);
+  try {
+    // 图片/链接：被导入文件目录视角 → 总纲目录视角
+    text = rewriteRelativePaths(text, path.dirname(srcAbs), ctx.masterDir);
+    // 被导入文件自身的 @import 递归处理；它的落点是 .dsh-gen/
+    text = await inlineDirectives(text, srcAbs, path.dirname(genAbs), ctx);
+  } finally {
+    ctx.stack.pop();
+  }
+
+  await fs.writeFile(genAbs, text, 'utf8');
+  return genAbs;
 }
 
 async function copyDir(src, dst) {
   await fs.mkdir(dst, { recursive: true });
   for (const entry of await fs.readdir(src, { withFileTypes: true })) {
     if (entry.name === 'node_modules' || entry.name === '.git') continue;
+    if (entry.name === GEN_DIR || entry.name.startsWith('dsh-crossnote-')) continue;
     const s = path.join(src, entry.name);
     const d = path.join(dst, entry.name);
     if (entry.isDirectory()) await copyDir(s, d);

@@ -43,7 +43,7 @@
   },
   "scripts": {
     "build": "node scripts/build.mjs",
-    "test": "node test/directive.test.js && node test/preprocess.test.js && node test/sideeffects.test.js && node test/detect.test.js"
+    "test": "node test/directive.test.js && node test/rewrite.test.js && node test/tidy.test.js && node test/preprocess.test.js && node test/sideeffects.test.js && node test/detect.test.js && node test/merge.test.js && node test/defect-regression.test.js"
   },
   "engines": {
     "node": ">=18.17.0"
@@ -53,6 +53,10 @@
     "@deepseek-ai/dsh-typert-protocol": "*",
     "@deepseek-ai/schemastery": "*",
     "react": "^18.2.0"
+  },
+  "dependencies": {
+    "crossnote": "^0.9.44",
+    "dompurify": "^3.5.0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-tools": {
