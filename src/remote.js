@@ -27,17 +27,24 @@ const REMOTE_METHODS = [
  * 尽力注册 RPC 服务；宿主未提供 typert-protocol 时静默跳过（工具仍可用）。
  * @param {object} ctx DSH Host context
  * @param {object} service crossnote service 实例
+ * @returns {boolean} 是否成功建立 RPC 服务
  */
 export function registerCrossnoteRemote(ctx, service) {
   let protocol;
   try {
-    // 宿主 profile 提供该 peer；裸仓库加载时降级为不注册。
+    // 宿主只为 peerDependencies 里声明过的包做解析路由
+    // （dsh-app-boot 的 readPeerNames 判定），所以 package.json 必须声明该 peer，
+    // 否则这里会 MODULE_NOT_FOUND 并静默降级，预览与导出会全部退化成不渲染。
     protocol = _require('@deepseek-ai/dsh-typert-protocol');
-  } catch {
-    return;
+  } catch (error) {
+    warn(ctx, `crossnote: typert-protocol unavailable (${error?.code ?? error?.message}); crossnote RPC disabled`);
+    return false;
   }
   const { TypertRemoteService } = protocol || {};
-  if (typeof TypertRemoteService !== 'function') return;
+  if (typeof TypertRemoteService !== 'function') {
+    warn(ctx, 'crossnote: typert-protocol missing TypertRemoteService; crossnote RPC disabled');
+    return false;
+  }
 
   class CrossnoteRemoteService extends TypertRemoteService {
     constructor(hostCtx) {
@@ -69,7 +76,22 @@ export function registerCrossnoteRemote(ctx, service) {
       try { ctx.reflect?.unprovide?.('crossnoteRemote'); } catch { /* ignore */ }
       try { instance.dispose?.(); } catch { /* ignore */ }
     });
-  } catch {
-    /* 宿主上下文不支持 Service 注册时跳过 */
+    return true;
+  } catch (error) {
+    /* 宿主上下文不支持 Service 注册时跳过，但要留痕，不能静默 */
+    warn(ctx, `crossnote: remote service registration failed (${error?.message ?? error})`);
+    return false;
   }
+}
+
+/** 用宿主 logger 留痕；拿不到 logger 时退回 console，绝不抛。 */
+function warn(ctx, message) {
+  try {
+    const logger = ctx?.logger?.('crossnote');
+    if (logger && typeof logger.warn === 'function') {
+      logger.warn(message);
+      return;
+    }
+  } catch { /* ignore */ }
+  try { console.warn(message); } catch { /* ignore */ }
 }
