@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { merge } from './src/merge.js';
 import { createCrossnoteService } from './src/service.js';
 import { DEFAULT_CONFIG } from './src/config.js';
+import { registerCrossnoteRemote } from './src/remote.js';
 
 // defineTool 是可选 peer：安装到宿主 profile 时由宿主提供；裸仓库加载时降级为恒等函数。
 // 加载本身不访问任何 ctx（AC-17）。
@@ -38,9 +39,39 @@ function textResult(lines) {
   return { content: [{ type: 'text', text: lines.join('\n') }] };
 }
 
+// defineTool 要求每个工具声明 output { schema, render }：
+// dsh-tools/lib/index.js:314 直接读 options.output.render，缺失即在激活期抛
+// "Cannot read properties of undefined (reading 'render')"。
+// 另外 parameters 必须是「属性映射」而非完整 {type:'object'} schema（见 lib/index.js:274）。
+const TEXT_OUTPUT = {
+  schema: {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      content: {
+        type: 'array',
+        required: true,
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            type: { type: 'string', required: true, enum: ['text'] },
+            text: { type: 'string', required: true },
+          },
+        },
+      },
+    },
+  },
+  render: (_args, value) => (value && Array.isArray(value.content) ? value.content : [{ type: 'text', text: String(value ?? '') }]),
+};
+
 export function apply(ctx, config = {}) {
   const cfg = { ...DEFAULT_CONFIG, ...(config || {}) };
   const service = createCrossnoteService(cfg);
+
+  // Client -> Host RPC：注册带 crossnote namespace 的 TypertRemoteService，
+  // 让浏览器半 ctx.remote.crossnote.render/export/... 真正可用（SRC fallback）。
+  registerCrossnoteRemote(ctx, service);
 
   // 挂载 Host service；cordis 提供多种注册面，逐层降级且全部可选，保证不抛。
   ctx.effect(() => {
@@ -80,14 +111,11 @@ export function apply(ctx, config = {}) {
         '支持 #heading 取章节、as="新标题" 改名、demote=N 标题降级；' +
         '规避数学/图表栅格化副作用。产物可直接用 Typora 打开。',
       parameters: {
-        type: 'object',
-        properties: {
-          source: { type: 'string', description: '总纲 markdown 文件路径（绝对或相对当前工作目录）' },
-          output: { type: 'string', description: '输出 .md 文件路径（绝对或相对当前工作目录）' },
-          crossnoteOptions: { type: 'object', description: '可选：覆盖 crossnote Notebook config' },
-        },
-        required: ['source', 'output'],
+        source: { type: 'string', required: true, description: '总纲 markdown 文件路径（绝对或相对当前工作目录）' },
+        output: { type: 'string', required: true, description: '输出 .md 文件路径（绝对或相对当前工作目录）' },
+        crossnoteOptions: { type: 'object', additionalProperties: true, description: '可选：覆盖 crossnote Notebook config' },
       },
+      output: TEXT_OUTPUT,
       async execute(args) {
         const result = await merge({
           source: args.source,
@@ -109,14 +137,11 @@ export function apply(ctx, config = {}) {
         '把 .md/.mdx 总纲（含 @import 展开）导出为 Markdown/HTML/PDF/EPUB。' +
         '与预览面板导出按钮、crossnote.export.<format> 命令共用同一导出实现。',
       parameters: {
-        type: 'object',
-        properties: {
-          source: { type: 'string', description: '总纲文件路径（绝对或相对当前工作目录）' },
-          format: { type: 'string', enum: ['markdown', 'html', 'pdf', 'pdf-prince', 'epub'], description: '导出格式' },
-          options: { type: 'object', description: '可选：outputDir 等导出参数' },
-        },
-        required: ['source', 'format'],
+        source: { type: 'string', required: true, description: '总纲文件路径（绝对或相对当前工作目录）' },
+        format: { type: 'string', required: true, enum: ['markdown', 'html', 'pdf', 'pdf-prince', 'epub'], description: '导出格式' },
+        options: { type: 'object', additionalProperties: true, description: '可选：outputDir 等导出参数' },
       },
+      output: TEXT_OUTPUT,
       async execute(args) {
         const result = await service.export({ source: args.source, format: args.format, options: args.options || {} });
         const lines = [
